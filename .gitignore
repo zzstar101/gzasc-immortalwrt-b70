@@ -1,0 +1,27 @@
+# Build outputs & ImageBuilder caches
+output/
+.imagebuilder/
+*.tar.zst
+*.tar.gz
+*.bin
+*.vhdx
+
+# Frontend build deps & caches
+web/node_modules/
+web/dist/
+web/*.tsbuildinfo
+
+# Local secrets / personal backups (never commit!)
+wireguard-keys.json
+backup*/
+client-configs/
+*.key
+*.pem
+.env
+.env.*
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

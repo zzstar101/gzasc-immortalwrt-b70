@@ -1,0 +1,63 @@
+name: Build GZASC HiWiFi B70 Firmware
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build React 19 Hardware Console
+        working-directory: web
+        run: |
+          npm ci
+          rm -rf ../files/www/console
+          npm run build
+
+      - name: Install ImageBuilder host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libncurses-dev zlib1g-dev gawk git gettext libssl-dev xsltproc rsync wget unzip python3 zstd file
+
+      - name: Build ImmortalWrt 25.12.2 Firmware (hiwifi_hc5962)
+        run: |
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gzasc-immortalwrt-25.12.2-hiwifi-b70
+          path: |
+            output/*.bin
+            output/sha256sums
+            output/*.manifest
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            output/*-squashfs-sysupgrade.bin
+            output/*-squashfs-factory.bin
+            output/sha256sums
+            output/*.manifest
+          generate_release_notes: true

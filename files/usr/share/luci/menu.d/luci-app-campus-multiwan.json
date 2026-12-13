@@ -1,0 +1,24 @@
+{
+	"admin/network/campus_multiwan": {
+		"title": "校园网多拨",
+		"order": 12,
+		"action": {
+			"type": "view",
+			"path": "campus-multiwan/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-campus-multiwan" ]
+		}
+	},
+	"admin/network/wg_easy": {
+		"title": "WireGuard 组网",
+		"order": 13,
+		"action": {
+			"type": "view",
+			"path": "campus-multiwan/wireguard"
+		},
+		"depends": {
+			"acl": [ "luci-app-campus-multiwan" ]
+		}
+	}
+}

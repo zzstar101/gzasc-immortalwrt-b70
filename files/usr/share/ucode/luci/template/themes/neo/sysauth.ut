@@ -1,0 +1,99 @@
+{#
+  Neo NOC Console v2 Login Terminal
+-#}
+{%
+	const boardinfo = ubus.call('system', 'board');
+	const hostname = striptags(boardinfo?.hostname ?? 'HiWiFi-B70');
+-%}
+{% include('header', { blank_page: true }) %}
+
+<div class="noc-login-stage">
+	<button type="button" class="noc-btn-ico noc-login-theme" id="noc-login-theme" title="切换暗色 / 亮色">
+		<svg class="noc-ico-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+		<svg class="noc-ico-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+	</button>
+
+	<div class="noc-login-box">
+		<div class="noc-login-bar mono">
+			<span class="noc-led noc-led-live"></span>
+			<span>SYS.CONSOLE // {{ hostname }}</span>
+			<span class="noc-login-tag">MT7621</span>
+		</div>
+
+		<div class="noc-login-body">
+			<h1>{{ hostname }}</h1>
+			<p class="noc-login-sub mono">ImmortalWrt 25.12.2 · Multi-WAN &amp; WireGuard Gateway</p>
+
+			{% if (fuser): %}
+			<div class="noc-login-err" role="alert">
+				{{ _('Invalid username and/or password! Please try again.') }}
+			</div>
+			{% endif %}
+
+			<form method="post" action="{{ http.getenv('REQUEST_URI') || '/cgi-bin/luci/' }}" id="noc-login-form">
+				<div class="noc-lfield">
+					<label for="luci_username" class="mono">OPERATOR</label>
+					<input name="luci_username" id="luci_username" type="text" autocomplete="username" value="{{ entityencode(duser, true) }}" required>
+				</div>
+
+				<div class="noc-lfield">
+					<label for="luci_password" class="mono">PASSPHRASE</label>
+					<div class="noc-pwd-box">
+						<input name="luci_password" id="luci_password" type="password" autocomplete="current-password" placeholder="••••••••">
+						<button type="button" class="noc-pwd-toggle" id="noc-pwd-toggle" aria-label="Toggle password">
+							<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+						</button>
+					</div>
+				</div>
+
+				<button type="button" class="noc-login-go" id="noc-login-btn">{{ _('Log in') }} →</button>
+			</form>
+		</div>
+	</div>
+</div>
+
+<script>
+(function(){
+	var form = document.getElementById('noc-login-form');
+	var btn = document.getElementById('noc-login-btn');
+	var pwd = document.getElementById('luci_password');
+	var eye = document.getElementById('noc-pwd-toggle');
+	var tbtn = document.getElementById('noc-login-theme');
+
+	if (tbtn) {
+		tbtn.addEventListener('click', function() {
+			var r = document.documentElement;
+			var isDark = r.getAttribute('data-darkmode') === 'true';
+			r.setAttribute('data-darkmode', isDark ? 'false' : 'true');
+			try { localStorage.setItem('noc-theme', isDark ? 'light' : 'dark'); } catch(e) {}
+		});
+	}
+	if (eye && pwd) {
+		eye.addEventListener('click', function() {
+			var p = pwd.type === 'password';
+			pwd.type = p ? 'text' : 'password';
+			eye.classList.toggle('active', p);
+		});
+	}
+	var submitNow = function() {
+		if (!form) return;
+		if (btn) {
+			btn.disabled = true;
+			btn.textContent = 'AUTHENTICATING…';
+		}
+		form.submit();
+	};
+	if (btn) btn.addEventListener('click', submitNow);
+	if (form) {
+		form.addEventListener('keydown', function(ev) {
+			if (ev.key === 'Enter') {
+				ev.preventDefault();
+				submitNow();
+			}
+		});
+	}
+	if (pwd) pwd.focus();
+})();
+</script>
+
+{% include('footer', { blank_page: true }) %}

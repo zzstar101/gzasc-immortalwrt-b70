@@ -1,0 +1,58 @@
+#!/bin/sh
+# Campus Multi-WAN instant failover keepalive hook for mwan3
+# Respects elastic slot desired state: STANDBY slots are never woken up by failover!
+
+[ -n "$INTERFACE" ] || exit 0
+[ -x /usr/libexec/campus-multiwan/auth.sh ] || exit 0
+
+STATE_DIR="/tmp/campus-multiwan"
+mkdir -p "$STATE_DIR"
+
+g_en=$(uci -q get campus_multiwan.main.enabled || echo "0")
+[ "$g_en" = "1" ] || exit 0
+
+line_en=$(uci -q get "campus_multiwan.${INTERFACE}.enabled" || echo "")
+if [ -n "$line_en" ]; then
+	[ "$line_en" = "1" ] || exit 0
+else
+	# Check if this is an active elastic slot
+	[ -f "$STATE_DIR/elastic.map" ] || exit 0
+	grep -q "^${INTERFACE} " "$STATE_DIR/elastic.map" 2>/dev/null || exit 0
+	[ "$(cat "$STATE_DIR/${INTERFACE}.desired" 2>/dev/null || echo STANDBY)" = "ACTIVE" ] || exit 0
+fi
+
+case "$ACTION" in
+	disconnected)
+		cool_file="$STATE_DIR/.reauth_cool.${INTERFACE}"
+		now=$(date +%s)
+		last=0
+		[ -f "$cool_file" ] && last=$(cat "$cool_file" 2>/dev/null || echo 0)
+		diff=$((now - last))
+		if [ "$diff" -lt 30 ] && [ "$diff" -ge 0 ]; then
+			exit 0
+		fi
+		printf '%s\n' "$now" > "$cool_file"
+		printf '%s [%s] mwan3 监测掉线，触发秒级自动重连\n' "$(date '+%m-%d %H:%M:%S')" "$INTERFACE" >> "$STATE_DIR/campus.log"
+		logger -t campus-multiwan "[$INTERFACE] mwan3 disconnected -> instant re-auth"
+		(
+			sleep 1
+			/usr/libexec/campus-multiwan/auth.sh login "$INTERFACE"
+		) </dev/null >/dev/null 2>&1 &
+		;;
+	connected)
+		sf="$STATE_DIR/${INTERFACE}.state"
+		prev_ip=""
+		prev_st=""
+		if [ -f "$sf" ]; then
+			prev_st=$(sed -n 's/^STATUS=//p' "$sf" | head -n 1)
+			prev_ip=$(sed -n 's/^EXIT_IP=//p' "$sf" | head -n 1)
+		fi
+		if [ "$prev_st" != "online" ] || [ -z "$prev_ip" ]; then
+			(
+				/usr/libexec/campus-multiwan/auth.sh probe "$INTERFACE"
+			) </dev/null >/dev/null 2>&1 &
+		fi
+		;;
+esac
+
+exit 0

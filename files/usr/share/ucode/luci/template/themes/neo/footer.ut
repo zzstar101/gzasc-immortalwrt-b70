@@ -1,0 +1,12 @@
+		{% if (!blank_page): %}
+				</main>
+
+				<footer class="noc-footer mono">
+					<span>{{ version.distname }} {{ version.distversion }} · Linux 6.12 · HiWiFi HC5962</span>
+				</footer>
+			</div>
+		</div>
+		<script>L.require('menu-noc2')</script>
+		{% endif %}
+	</body>
+</html>

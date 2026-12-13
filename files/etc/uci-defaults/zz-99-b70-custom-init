@@ -1,0 +1,98 @@
+#!/bin/sh
+# HiWiFi B70 (HC5962) GZASC ImmortalWrt 25.12.2 First-Boot Initialization
+# Runs once automatically on fresh flash (uci-defaults)
+
+# 1. Default root password (please change immediately after first login!)
+printf 'password\npassword\n' | passwd root >/dev/null 2>&1 || true
+
+# 2. System identity, timezone & China NTP
+uci set system.@system[0].hostname='GZASC-B70'
+uci set system.@system[0].timezone='CST-8'
+uci set system.@system[0].zonename='Asia/Shanghai'
+uci -q delete system.ntp.server || true
+uci add_list system.ntp.server='ntp.tencent.com'
+uci add_list system.ntp.server='ntp1.aliyun.com'
+uci add_list system.ntp.server='ntp.ntsc.ac.cn'
+uci add_list system.ntp.server='cn.ntp.org.cn'
+uci commit system
+
+# 3. LuCI Chinese + Neo Minimalist default theme
+uci set luci.main.lang='zh_cn'
+uci set luci.themes.Neo='/luci-static/neo'
+uci set luci.main.mediaurlbase='/luci-static/neo'
+uci commit luci
+
+# 4. Network: preserve device's real factory MACs & enable all-CPU RPS/RFS packet steering
+uci set network.globals.packet_steering='2'
+uci set network.globals.steering_flows='512'
+uci set network.wan.metric='10'
+uci commit network
+
+# 5. DHCP / dnsmasq: RAM-friendly cache + IPv4 campus optimization
+uci set dhcp.@dnsmasq[0].cachesize='4096'
+uci set dhcp.@dnsmasq[0].min_cache_ttl='3600'
+uci set dhcp.@dnsmasq[0].use_stale_cache='3600'
+uci set dhcp.@dnsmasq[0].nonegcache='1'
+uci set dhcp.@dnsmasq[0].filter_aaaa='1'
+uci set dhcp.@dnsmasq[0].filter_a='0'
+uci set dhcp.lan.dhcpv6='disabled'
+uci set dhcp.lan.ra='disabled'
+uci set dhcp.lan.ra_slaac='0'
+uci commit dhcp
+grep -q '^log-facility=' /etc/dnsmasq.conf 2>/dev/null || echo 'log-facility=/dev/null' >> /etc/dnsmasq.conf
+
+# 6. Firewall: enable FullCone NAT (offload auto-managed by campus-multiwan sync)
+uci set firewall.@defaults[0].fullcone='1'
+uci set firewall.@defaults[0].fullcone6='0'
+uci commit firewall
+
+# 7. Wi-Fi: clean CN defaults (2.4G CH13 HT20 / 5G CH48 VHT80)
+if uci -q get wireless.radio0 >/dev/null; then
+	uci set wireless.radio0.disabled='0'
+	uci set wireless.radio0.country='CN'
+	uci set wireless.radio0.channel='13'
+	uci set wireless.radio0.htmode='HT20'
+fi
+if uci -q get wireless.default_radio0 >/dev/null; then
+	uci set wireless.default_radio0.disabled='0'
+	uci set wireless.default_radio0.ssid='GZASC-Router'
+	uci set wireless.default_radio0.encryption='psk2'
+	uci set wireless.default_radio0.key='12345678'
+fi
+if uci -q get wireless.radio1 >/dev/null; then
+	uci set wireless.radio1.disabled='0'
+	uci set wireless.radio1.country='CN'
+	uci set wireless.radio1.channel='48'
+	uci set wireless.radio1.htmode='VHT80'
+	uci set wireless.radio1.txpower='20'
+fi
+if uci -q get wireless.default_radio1 >/dev/null; then
+	uci set wireless.default_radio1.disabled='0'
+	uci set wireless.default_radio1.ssid='GZASC-Router-5G'
+	uci set wireless.default_radio1.encryption='psk2'
+	uci set wireless.default_radio1.key='12345678'
+fi
+uci commit wireless
+
+# 8. Crontab: enable 5G watchdog + wire up WireGuard, Campus Multi-WAN & SmartDNS
+mkdir -p /etc/crontabs
+touch /etc/crontabs/root
+grep -q '5g-watchdog.sh' /etc/crontabs/root || echo '* * * * * /usr/bin/5g-watchdog.sh' >> /etc/crontabs/root
+
+if [ -x /usr/libexec/campus-multiwan/wg_sync.sh ]; then
+	/usr/libexec/campus-multiwan/wg_sync.sh init || true
+fi
+
+if [ -x /usr/libexec/campus-multiwan/sync.sh ]; then
+	/usr/libexec/campus-multiwan/sync.sh init || true
+fi
+
+if [ -x /usr/libexec/campus-multiwan/dns_sync.sh ]; then
+	/usr/libexec/campus-multiwan/dns_sync.sh init || true
+fi
+
+if [ -x /etc/init.d/sqm ]; then
+	/etc/init.d/sqm disable >/dev/null 2>&1 || true
+fi
+
+exit 0

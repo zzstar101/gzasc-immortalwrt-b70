@@ -1,0 +1,7 @@
+## Block IPv6 DNS from LAN clients so no AAAA can be resolved behind dnsmasq.
+## fw4 includes every *.nft here inside the inet/fw4 table.
+chain user_pre_forward {
+    type filter hook forward priority -1; policy accept;
+    iifname "br-lan" oifname "wan" meta nfproto ipv6 udp dport 53 drop
+    iifname "br-lan" oifname "wan" meta nfproto ipv6 tcp dport 53 drop
+}

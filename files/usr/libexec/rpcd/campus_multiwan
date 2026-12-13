@@ -1,0 +1,1349 @@
+#!/bin/sh
+# Ultra-light ubus rpcd backend for HiWiFi B70 Control Center (zero resident RAM)
+
+. /usr/share/libubox/jshn.sh
+. /lib/functions.sh
+
+STATE_DIR="/tmp/campus-multiwan"
+AUTH_SH="/usr/libexec/campus-multiwan/auth.sh"
+SYNC_SH="/usr/libexec/campus-multiwan/sync.sh"
+WG_SYNC="/usr/libexec/campus-multiwan/wg_sync.sh"
+ACCT_SH="/usr/libexec/campus-multiwan/account_info.sh"
+DNS_SYNC="/usr/libexec/campus-multiwan/dns_sync.sh"
+ELASTIC_SH="/usr/libexec/campus-multiwan/elastic.sh"
+
+# Pick next unused vwanN name and collision-free LAA unicast MAC derived from this router's own wan MAC
+alloc_next_vwan() {
+	local idx=1
+	while uci -q get "campus_multiwan.vwan${idx}" >/dev/null 2>&1; do
+		idx=$((idx + 1))
+	done
+	NEXT_IFACE="vwan${idx}"
+
+	local wan_mac base_prefix b1 b6
+	wan_mac=$(cat /sys/class/net/wan/address 2>/dev/null | tr 'A-F' 'a-f' || true)
+	if printf '%s' "$wan_mac" | grep -qE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'; then
+		b1=$(printf '%s' "$wan_mac" | cut -d: -f1)
+		b1=$(printf '%02x' $(( (0x$b1 | 2) & 254 )))
+		base_prefix="${b1}:$(printf '%s' "$wan_mac" | cut -d: -f2-5)"
+		b6=$(printf '%d' "0x$(printf '%s' "$wan_mac" | cut -d: -f6)")
+	else
+		base_prefix="02:47:5a:53:43"
+		b6=16
+	fi
+
+	local used_macs
+	used_macs=$(uci -q show campus_multiwan | sed -n "s/.*\.macaddr='\([^']*\)'.*/\1/p" | tr 'A-F' 'a-f')
+	local step=1
+	while [ "$step" -lt 240 ]; do
+		local oct=$(( (b6 + step) % 250 + 2 ))
+		local hex
+		hex=$(printf '%02x' "$oct")
+		local cand="${base_prefix}:${hex}"
+		if [ "$cand" != "$wan_mac" ] && ! printf '%s\n' "$used_macs" | grep -qx "$cand"; then
+			NEXT_MAC="$cand"
+			return 0
+		fi
+		step=$((step + 1))
+	done
+	NEXT_MAC="02:47:5a:53:44:$(printf '%02x' "$idx")"
+}
+
+emit_radio() {
+	local r="$1"
+	local net_wifi="$2"
+	local isec="default_${r}"
+
+	local r_dis i_dis en band chan htmode ssid key enc
+	r_dis=$(uci -q get "wireless.${r}.disabled" || echo "0")
+	i_dis=$(uci -q get "wireless.${isec}.disabled" || echo "0")
+	en=1
+	if [ "$r_dis" = "1" ] || [ "$i_dis" = "1" ]; then
+		en=0
+	fi
+	band=$(uci -q get "wireless.${r}.band" || true)
+	chan=$(uci -q get "wireless.${r}.channel" || echo "auto")
+	htmode=$(uci -q get "wireless.${r}.htmode" || true)
+	ssid=$(uci -q get "wireless.${isec}.ssid" || true)
+	key=$(uci -q get "wireless.${isec}.key" || true)
+	enc=$(uci -q get "wireless.${isec}.encryption" || echo "psk2")
+
+	local up=0 dev="" live_ch=0 txp=0 hw="" freq=0 cnt=0
+	if [ -n "$net_wifi" ]; then
+		if [ "$(printf '%s' "$net_wifi" | jsonfilter -e "@.${r}.up" 2>/dev/null)" = "true" ]; then
+			up=1
+		fi
+		dev=$(printf '%s' "$net_wifi" | jsonfilter -e "@.${r}.interfaces[0].ifname" 2>/dev/null || true)
+	fi
+
+	if [ -n "$dev" ]; then
+		local iwj
+		iwj=$(ubus call iwinfo info "{\"device\":\"$dev\"}" 2>/dev/null || true)
+		if [ -n "$iwj" ]; then
+			live_ch=$(printf '%s' "$iwj" | jsonfilter -e '@.channel' 2>/dev/null || echo 0)
+			txp=$(printf '%s' "$iwj" | jsonfilter -e '@.txpower' 2>/dev/null || echo 0)
+			hw=$(printf '%s' "$iwj" | jsonfilter -e '@.hardware.name' 2>/dev/null || true)
+			freq=$(printf '%s' "$iwj" | jsonfilter -e '@.frequency' 2>/dev/null || echo 0)
+		fi
+		cnt=$(iw dev "$dev" station dump 2>/dev/null | grep -c '^Station ' || echo 0)
+	fi
+
+	local band_label="2.4G"
+	[ "$band" = "5g" ] || [ "$r" = "radio1" ] && band_label="5G"
+
+	json_add_object ""
+	json_add_string "id" "$r"
+	json_add_string "band" "$band_label"
+	json_add_string "dev" "$dev"
+	json_add_boolean "enabled" "$en"
+	json_add_boolean "up" "$up"
+	json_add_string "ssid" "$ssid"
+	json_add_string "key" "$key"
+	json_add_string "encryption" "$enc"
+	json_add_string "channel" "$chan"
+	json_add_int "live_channel" "${live_ch:-0}"
+	json_add_string "htmode" "$htmode"
+	json_add_int "txpower" "${txp:-0}"
+	json_add_int "frequency" "${freq:-0}"
+	json_add_string "hw" "$hw"
+	json_add_int "clients" "${cnt:-0}"
+	json_close_object
+}
+
+emit_clients_raw() {
+	local net_wifi r dev band
+	net_wifi=$(ubus call network.wireless status '{}' 2>/dev/null || true)
+	for r in radio0 radio1; do
+		band="2.4G"
+		[ "$r" = "radio1" ] && band="5G"
+		dev=$(printf '%s' "$net_wifi" | jsonfilter -e "@.${r}.interfaces[0].ifname" 2>/dev/null || true)
+		if [ -n "$dev" ]; then
+			iw dev "$dev" station dump 2>/dev/null | awk -v b="$band" '
+			/^Station / {
+				if (mac != "") printf "WIFI\t%s\t%s\t%s\t%s\t%s\n", tolower(mac), b, sig, rxr, inact
+				mac=$2; sig=""; rxr=""; inact="0"
+			}
+			/signal:[[:space:]]/ { sig=$2 }
+			/rx bitrate:/ {
+				line=$0
+				sub(/.*rx bitrate:[[:space:]]*/, "", line)
+				sub(/[[:space:]]+(MCS|VHT|HE|short|HT).*/, "", line)
+				rxr=line
+			}
+			/inactive time:/ { inact=$3 }
+			END {
+				if (mac != "") printf "WIFI\t%s\t%s\t%s\t%s\t%s\n", tolower(mac), b, sig, rxr, inact
+			}'
+		fi
+	done
+
+	ip -4 neigh show dev br-lan 2>/dev/null | awk '{
+		if ($2 == "lladdr" && $3 != "") {
+			printf "NEIGH\t%s\t%s\t%s\n", tolower($3), $1, $4
+		}
+	}'
+
+	if [ -f /tmp/dhcp.leases ]; then
+		awk '{
+			name=$4
+			if (name == "*") name=""
+			printf "LEASE\t%s\t%s\t%s\t%s\n", tolower($2), $3, name, $1
+		}' /tmp/dhcp.leases
+	fi
+}
+
+emit_clients_json() {
+	local tab
+	tab=$(printf '\t')
+	local merged
+	merged=$(emit_clients_raw | awk -F'\t' '
+	$1 == "WIFI" {
+		m=$2; seen[m]=1; wband[m]=$3; wsig[m]=$4; wrx[m]=$5; winact[m]=$6
+	}
+	$1 == "NEIGH" {
+		m=$2; seen[m]=1; nip[m]=$3; nst[m]=$4
+	}
+	$1 == "LEASE" {
+		m=$2; seen[m]=1; lip[m]=$3; lname[m]=$4
+	}
+	END {
+		for (m in seen) {
+			ip = (nip[m] != "" ? nip[m] : lip[m])
+			name = lname[m]
+			sig = (wsig[m] != "" ? wsig[m] : "0")
+			rxr = wrx[m]
+			st = nst[m]
+			on = 0
+			if (wband[m] != "") on = 1
+			else if (st == "REACHABLE" || st == "DELAY" || st == "PROBE" || st == "STALE") on = 1
+			conn = (wband[m] != "" ? wband[m] : (on ? "wired" : "offline"))
+			printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\n", m, ip, name, conn, sig, rxr, st, on
+		}
+	}')
+
+	json_init
+	json_add_array "clients"
+	local old_ifs="$IFS"
+	IFS='
+'
+	for row in $merged; do
+		[ -n "$row" ] || continue
+		local c_mac c_ip c_name c_conn c_sig c_rx c_st c_on
+		c_mac=$(printf '%s' "$row" | cut -f1)
+		c_ip=$(printf '%s' "$row" | cut -f2)
+		c_name=$(printf '%s' "$row" | cut -f3)
+		c_conn=$(printf '%s' "$row" | cut -f4)
+		c_sig=$(printf '%s' "$row" | cut -f5)
+		c_rx=$(printf '%s' "$row" | cut -f6)
+		c_st=$(printf '%s' "$row" | cut -f7)
+		c_on=$(printf '%s' "$row" | cut -f8)
+		json_add_object ""
+		json_add_string "mac" "$c_mac"
+		json_add_string "ip" "$c_ip"
+		json_add_string "name" "$c_name"
+		json_add_string "conn" "$c_conn"
+		json_add_int "signal" "${c_sig:-0}"
+		json_add_string "rx_rate" "$c_rx"
+		json_add_string "state" "$c_st"
+		json_add_boolean "online" "${c_on:-0}"
+		json_close_object
+	done
+	IFS="$old_ifs"
+	json_close_array
+	json_dump
+}
+
+emit_dns_status() {
+	local en ad spd exp pref csz ipv4 hijack
+	en=$(uci -q get b70_dns.main.enabled || echo "1")
+	ad=$(uci -q get b70_dns.main.adblock || echo "1")
+	spd=$(uci -q get b70_dns.main.speed_mode || echo "ping,tcp:80,tcp:443")
+	exp=$(uci -q get b70_dns.main.serve_expired || echo "1")
+	pref=$(uci -q get b70_dns.main.prefetch || echo "1")
+	csz=$(uci -q get b70_dns.main.cache_size || echo "8192")
+	ipv4=$(uci -q get b70_dns.main.force_ipv4 || echo "1")
+	hijack=$(uci -q get b70_dns.main.dns_hijack || echo "0")
+
+	local pid running=0 mem_kb=0
+	pid=$(pidof smartdns 2>/dev/null | awk '{print $1}' || true)
+	if [ -n "$pid" ]; then
+		running=1
+		mem_kb=$(awk '/^VmRSS:/{print $2}' "/proc/$pid/status" 2>/dev/null || echo 0)
+	fi
+
+	local rules=0 updated=0
+	if [ -f /tmp/b70-dns/meta ]; then
+		rules=$(sed -n 's/^RULES=//p' /tmp/b70-dns/meta | head -n 1)
+		updated=$(sed -n 's/^UPDATED=//p' /tmp/b70-dns/meta | head -n 1)
+	elif [ -f /tmp/b70-dns/anti-ad.conf ]; then
+		rules=$(grep -c '^address /' /tmp/b70-dns/anti-ad.conf 2>/dev/null || echo 0)
+		updated=$(date -r /tmp/b70-dns/anti-ad.conf +%s 2>/dev/null || echo 0)
+	fi
+
+	json_init
+	json_add_boolean "enabled" "$en"
+	json_add_boolean "running" "$running"
+	json_add_boolean "adblock" "$ad"
+	json_add_int "adblock_rules" "${rules:-0}"
+	json_add_int "adblock_updated" "${updated:-0}"
+	json_add_string "speed_mode" "$spd"
+	json_add_boolean "serve_expired" "$exp"
+	json_add_boolean "prefetch" "$pref"
+	json_add_int "cache_size" "${csz:-8192}"
+	json_add_boolean "force_ipv4" "$ipv4"
+	json_add_boolean "dns_hijack" "$hijack"
+	json_add_int "mem_kb" "${mem_kb:-0}"
+
+	json_add_array "whitelist"
+	emit_wl_item() { [ -n "$1" ] && json_add_string "" "$1"; }
+	config_load b70_dns
+	config_list_foreach main whitelist emit_wl_item
+	json_close_array
+
+	json_add_array "blacklist"
+	emit_bl_item() { [ -n "$1" ] && json_add_string "" "$1"; }
+	config_list_foreach main blacklist emit_bl_item
+	json_close_array
+
+	json_dump
+}
+
+emit_dns_test() {
+	local t1 t2 ms_norm ms_ad norm_out norm_ip ad_out ad_ip ad_blocked=0
+	t1=$(awk '{print int($1*1000)}' /proc/uptime 2>/dev/null || echo 0)
+	norm_out=$(nslookup www.baidu.com 127.0.0.1 2>&1 || true)
+	t2=$(awk '{print int($1*1000)}' /proc/uptime 2>/dev/null || echo 0)
+	ms_norm=$((t2 - t1))
+	[ "$ms_norm" -lt 0 ] && ms_norm=0
+	norm_ip=$(printf '%s\n' "$norm_out" | awk '/^Address/ { ip=$NF; if (ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && ip != "127.0.0.1") { print ip; exit } }')
+
+	t1=$(awk '{print int($1*1000)}' /proc/uptime 2>/dev/null || echo 0)
+	ad_out=$(nslookup ad.doubleclick.net 127.0.0.1 2>&1 || true)
+	t2=$(awk '{print int($1*1000)}' /proc/uptime 2>/dev/null || echo 0)
+	ms_ad=$((t2 - t1))
+	[ "$ms_ad" -lt 0 ] && ms_ad=0
+	ad_ip=$(printf '%s\n' "$ad_out" | awk '/^Address/ { ip=$NF; if (ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && ip != "127.0.0.1") { print ip; exit } }')
+	if [ -z "$ad_ip" ] || [ "$ad_ip" = "0.0.0.0" ] || [ "$ad_ip" = "127.0.0.1" ]; then
+		ad_blocked=1
+	fi
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_string "normal_domain" "www.baidu.com"
+	json_add_string "normal_ip" "${norm_ip:-}"
+	json_add_int "normal_ms" "$ms_norm"
+	json_add_string "ad_domain" "ad.doubleclick.net"
+	json_add_string "ad_ip" "${ad_ip:-NXDOMAIN}"
+	json_add_boolean "ad_blocked" "$ad_blocked"
+	json_add_int "ad_ms" "$ms_ad"
+	json_dump
+}
+
+emit_sqm_status() {
+	local en iface dl ul qdisc script preset active=0
+	en=$(uci -q get sqm.eth1.enabled || echo "0")
+	iface=$(uci -q get sqm.eth1.interface || echo "wan")
+	dl=$(uci -q get sqm.eth1.download || echo "0")
+	ul=$(uci -q get sqm.eth1.upload || echo "38000")
+	qdisc=$(uci -q get sqm.eth1.qdisc || echo "fq_codel")
+	script=$(uci -q get sqm.eth1.script || echo "simple.qos")
+
+	if [ "$en" != "1" ]; then
+		preset="off"
+	elif [ "$qdisc" = "cake" ]; then
+		preset="cake"
+	elif [ "${dl:-0}" -le 0 ] 2>/dev/null; then
+		preset="upload_only"
+	else
+		preset="gaming"
+	fi
+
+	local tc_out tc_q="" tc_bytes="0" tc_drop="0" tc_over="0"
+	tc_out=$(tc -s qdisc show dev "$iface" 2>/dev/null || true)
+	if printf '%s' "$tc_out" | grep -qE 'qdisc (cake|htb|fq_codel)'; then
+		if [ "$en" = "1" ]; then
+			active=1
+			tc_q=$(printf '%s\n' "$tc_out" | awk '/^qdisc (cake|htb|fq_codel)/{print $2; exit}')
+			tc_bytes=$(printf '%s\n' "$tc_out" | awk '/Sent [0-9]+ bytes/{print $2; exit}')
+			tc_drop=$(printf '%s\n' "$tc_out" | sed -n 's/.*dropped \([0-9]*\).*/\1/p' | head -n 1)
+			tc_over=$(printf '%s\n' "$tc_out" | sed -n 's/.*overlimits \([0-9]*\).*/\1/p' | head -n 1)
+		fi
+	fi
+
+	json_init
+	json_add_boolean "enabled" "$en"
+	json_add_boolean "active" "$active"
+	json_add_string "preset" "$preset"
+	json_add_string "interface" "$iface"
+	json_add_int "download" "${dl:-0}"
+	json_add_int "upload" "${ul:-38000}"
+	json_add_string "qdisc" "$qdisc"
+	json_add_string "script" "$script"
+	json_add_string "tc_qdisc" "$tc_q"
+	json_add_string "tc_sent_bytes" "${tc_bytes:-0}"
+	json_add_int "tc_dropped" "${tc_drop:-0}"
+	json_add_int "tc_overlimits" "${tc_over:-0}"
+	json_dump
+}
+
+emit_wol_list() {
+	local neigh_dump lease_dump
+	neigh_dump=$(ip -4 neigh show dev br-lan 2>/dev/null || true)
+	lease_dump=$(cat /tmp/dhcp.leases 2>/dev/null || true)
+
+	json_init
+	json_add_array "devices"
+	config_load b70_wol
+
+	emit_wol_dev() {
+		local sec="$1"
+		local name mac iface
+		config_get name "$sec" name "$sec"
+		config_get mac "$sec" mac ""
+		config_get iface "$sec" iface "br-lan"
+		[ -n "$mac" ] || return 0
+
+		local mac_l
+		mac_l=$(printf '%s' "$mac" | tr 'A-F' 'a-f')
+		local ip="" st="" online=0
+		ip=$(printf '%s\n' "$neigh_dump" | awk -v m="$mac_l" 'tolower($3)==m {print $1; exit}')
+		st=$(printf '%s\n' "$neigh_dump" | awk -v m="$mac_l" 'tolower($3)==m {print $4; exit}')
+		[ -z "$ip" ] && ip=$(printf '%s\n' "$lease_dump" | awk -v m="$mac_l" 'tolower($2)==m {print $3; exit}')
+		case "$st" in
+			REACHABLE|DELAY|PROBE|STALE) online=1 ;;
+		esac
+
+		json_add_object ""
+		json_add_string "id" "$sec"
+		json_add_string "name" "$name"
+		json_add_string "mac" "$mac_l"
+		json_add_string "iface" "$iface"
+		json_add_string "ip" "$ip"
+		json_add_boolean "online" "$online"
+		json_close_object
+	}
+
+	config_foreach emit_wol_dev device
+	json_close_array
+	json_dump
+}
+
+case "$1" in
+	list)
+		cat << 'EOF'
+{
+  "status": {},
+  "logs": {},
+  "action": { "op": "String", "iface": "String" },
+  "quick_add": { "username": "String", "password": "String", "remark": "String", "weight": 0 },
+  "quick_del": { "iface": "String" },
+  "quick_edit": { "iface": "String", "enabled": true, "username": "String", "password": "String", "remark": "String", "weight": 1 },
+  "toggle_line": { "iface": "String", "enabled": true },
+  "set_global": { "enabled": true, "mode": "String", "sticky_timeout": 600, "auto_offload": true, "check_interval": 2 },
+  "wg_status": {},
+  "wg_save": { "enabled": true, "local_ip": "String", "private_key": "String", "peer_public_key": "String", "endpoint_host": "String", "endpoint_port": 51820, "allowed_ips": "String", "keepalive": 25, "allow_lan": true, "allow_campus": true },
+  "wg_toggle": { "enabled": true },
+  "wg_genkey": {},
+  "wifi_status": {},
+  "wifi_save": { "radio": "String", "enabled": true, "ssid": "String", "key": "String", "channel": "String", "htmode": "String" },
+  "clients": {},
+  "sys_overview": {},
+  "sys_action": { "op": "String" },
+  "account_detail": { "iface": "String", "force": false },
+  "mab_toggle": { "iface": "String", "enable": true },
+  "mab_unbind": { "iface": "String", "mac": "String" },
+  "kick_device": { "iface": "String", "ip": "String" },
+  "dns_status": {},
+  "dns_save": { "enabled": true, "adblock": true, "speed_mode": "String", "serve_expired": true, "prefetch": true, "cache_size": 8192, "force_ipv4": true, "dns_hijack": false, "whitelist": "String", "blacklist": "String" },
+  "dns_update_rules": {},
+  "dns_test": {},
+  "sqm_status": {},
+  "sqm_save": { "enabled": false, "preset": "String", "download": 0, "upload": 38000, "qdisc": "String" },
+  "wol_list": {},
+  "wol_wake": { "mac": "String", "name": "String" },
+  "wol_save": { "name": "String", "mac": "String" },
+  "wol_del": { "id": "String" },
+  "elastic_status": {},
+  "elastic_save": { "enabled": true, "mode": "String", "extra_slots": 1, "reserve_slots": 1, "dev_start": 2, "bw_up_mbps": 85, "bw_down_mbps": 20, "cooldown_sec": 300 },
+  "elastic_action": { "op": "String", "iface": "String" }
+}
+EOF
+		;;
+	call)
+		case "$2" in
+			status)
+				json_init
+
+				g_en=$(uci -q get campus_multiwan.main.enabled || echo "0")
+				g_mode=$(uci -q get campus_multiwan.main.mode || echo "aggregate")
+				g_st=$(uci -q get campus_multiwan.main.sticky_timeout || echo "600")
+				g_offload=$(uci -q get campus_multiwan.main.auto_offload || echo "1")
+				g_int=$(uci -q get campus_multiwan.main.check_interval || echo "2")
+				fw_hw=$(uci -q get firewall.@defaults[0].flow_offloading_hw || echo "0")
+				fw_sw=$(uci -q get firewall.@defaults[0].flow_offloading || echo "0")
+				inst_reauth=0
+				grep -q 'campus-multiwan/auth.sh' /etc/mwan3.user 2>/dev/null && inst_reauth=1
+
+				json_add_boolean "enabled" "$g_en"
+				json_add_string "mode" "$g_mode"
+				json_add_int "sticky_timeout" "${g_st:-600}"
+				json_add_boolean "auto_offload" "$g_offload"
+				json_add_int "check_interval" "${g_int:-2}"
+				json_add_boolean "hw_offload" "$fw_hw"
+				json_add_boolean "sw_offload" "$fw_sw"
+				json_add_boolean "instant_reauth" "$inst_reauth"
+
+				mem_tot=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+				mem_avail=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+				ct_cur=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)
+				ct_max=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo 32768)
+				load_1m=$(awk '{print $1}' /proc/loadavg 2>/dev/null || echo "0.00")
+				up_sec=$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null || echo 0)
+
+				json_add_int "mem_total_kb" "${mem_tot:-0}"
+				json_add_int "mem_avail_kb" "${mem_avail:-0}"
+				json_add_int "conntrack_count" "${ct_cur:-0}"
+				json_add_int "conntrack_max" "${ct_max:-32768}"
+				json_add_string "load_1m" "${load_1m:-0.00}"
+				json_add_int "uptime" "${up_sec:-0}"
+
+				mwan_json=$(ubus call mwan3 status '{}' 2>/dev/null || true)
+
+				json_add_array "lines"
+				config_load campus_multiwan
+
+				emit_line() {
+					local sec="$1"
+					local en is_pri mac weight user remark
+					config_get en "$sec" enabled "0"
+					config_get is_pri "$sec" is_primary "0"
+					config_get mac "$sec" macaddr ""
+					config_get weight "$sec" weight "1"
+					config_get user "$sec" username ""
+					config_get remark "$sec" remark ""
+
+					local ifj="" if_up="0" ip="" gw="" dev="" uptime="0"
+					ifj=$(ifstatus "$sec" 2>/dev/null || true)
+					if [ -n "$ifj" ]; then
+						[ "$(printf '%s' "$ifj" | jsonfilter -e '@.up' 2>/dev/null)" = "true" ] && if_up="1"
+						ip=$(printf '%s' "$ifj" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null || true)
+						gw=$(printf '%s' "$ifj" | jsonfilter -e '@.route[0].nexthop' 2>/dev/null || true)
+						dev=$(printf '%s' "$ifj" | jsonfilter -e '@.l3_device' 2>/dev/null || true)
+						uptime=$(printf '%s' "$ifj" | jsonfilter -e '@.uptime' 2>/dev/null || echo "0")
+					fi
+					[ -z "$dev" ] && dev="$sec"
+
+					local rx="0" tx="0" cur_mac="$mac"
+					if [ -d "/sys/class/net/$dev" ]; then
+						rx=$(cat "/sys/class/net/$dev/statistics/rx_bytes" 2>/dev/null || echo 0)
+						tx=$(cat "/sys/class/net/$dev/statistics/tx_bytes" 2>/dev/null || echo 0)
+						[ -z "$cur_mac" ] && cur_mac=$(cat "/sys/class/net/$dev/address" 2>/dev/null || true)
+					fi
+
+					local auth_st="unknown" auth_msg="" exit_ip="" isp="" updated="0" has_sess=0
+					local sf="$STATE_DIR/$sec.state"
+					if [ -f "$sf" ]; then
+						auth_st=$(sed -n 's/^STATUS=//p' "$sf" | head -n 1)
+						auth_msg=$(sed -n 's/^MSG=//p' "$sf" | head -n 1)
+						exit_ip=$(sed -n 's/^EXIT_IP=//p' "$sf" | head -n 1)
+						isp=$(sed -n 's/^ISP=//p' "$sf" | head -n 1)
+						updated=$(sed -n 's/^UPDATED=//p' "$sf" | head -n 1)
+						local u_idx
+						u_idx=$(sed -n 's/^USER_INDEX=//p' "$sf" | head -n 1)
+						[ -n "$u_idx" ] && has_sess=1
+					fi
+					if [ "$has_sess" = "0" ] && [ -f /etc/campus-multiwan.sessions ]; then
+						grep -q "^${sec}=." /etc/campus-multiwan.sessions 2>/dev/null && has_sess=1
+					fi
+
+					local acct_name="" acct_onl=-1 acct_mab=-1 acct_mcnt=0 acct_mmax=3
+					local mf="$STATE_DIR/$sec.acct.meta"
+					if [ -f "$mf" ]; then
+						acct_name=$(sed -n 's/^USER_NAME=//p' "$mf" | head -n 1)
+						acct_onl=$(sed -n 's/^ONLINE_COUNT=//p' "$mf" | head -n 1)
+						acct_mab=$(sed -n 's/^HAS_MAB=//p' "$mf" | head -n 1)
+						acct_mcnt=$(sed -n 's/^MAB_COUNT=//p' "$mf" | head -n 1)
+						acct_mmax=$(sed -n 's/^MAB_MAX=//p' "$mf" | head -n 1)
+					fi
+
+					local mwan_st="disabled"
+					if [ -n "$mwan_json" ]; then
+						mwan_st=$(printf '%s' "$mwan_json" | jsonfilter -e "@.interfaces.${sec}.status" 2>/dev/null || echo "disabled")
+					fi
+
+					json_add_object ""
+					json_add_string "id" "$sec"
+					json_add_boolean "enabled" "$en"
+					json_add_boolean "is_primary" "$is_pri"
+					json_add_string "remark" "$remark"
+					json_add_string "mac" "$cur_mac"
+					json_add_int "weight" "${weight:-1}"
+					json_add_string "username" "$user"
+					json_add_boolean "up" "$if_up"
+					json_add_string "ip" "$ip"
+					json_add_string "gw" "$gw"
+					json_add_string "dev" "$dev"
+					json_add_int "uptime" "${uptime:-0}"
+					json_add_string "rx_bytes" "${rx:-0}"
+					json_add_string "tx_bytes" "${tx:-0}"
+					json_add_string "auth_status" "${auth_st:-unknown}"
+					json_add_string "auth_msg" "$auth_msg"
+					json_add_string "exit_ip" "$exit_ip"
+					json_add_string "isp" "$isp"
+					json_add_int "updated" "${updated:-0}"
+					json_add_string "mwan_status" "$mwan_st"
+					json_add_boolean "has_session" "$has_sess"
+					json_add_string "acct_name" "$acct_name"
+					json_add_int "online_devices_count" "${acct_onl:--1}"
+					json_add_int "has_mab" "${acct_mab:--1}"
+					json_add_int "mab_count" "${acct_mcnt:-0}"
+					json_add_int "mab_max" "${acct_mmax:-3}"
+					json_close_object
+				}
+
+				config_foreach emit_line line
+				json_close_array
+				json_dump
+				;;
+
+			quick_add)
+				read -r input
+				json_load "$input"
+				json_get_var q_user username ""
+				json_get_var q_pass password ""
+				json_get_var q_remark remark ""
+				json_get_var q_weight weight "0"
+
+				ok=1
+				msg=""
+				if [ -z "$q_user" ] || [ -z "$q_pass" ]; then
+					ok=0
+					msg="请填写校园网学号和密码"
+				else
+					NEXT_IFACE=""
+					NEXT_MAC=""
+					alloc_next_vwan
+					auto_weight=0
+					w_init="$q_weight"
+					if [ "${w_init:-0}" -le 0 ] 2>/dev/null; then
+						w_init=1
+						auto_weight=1
+					fi
+					rmk="$q_remark"
+					[ -z "$rmk" ] && rmk="$NEXT_IFACE"
+
+					uci set "campus_multiwan.${NEXT_IFACE}=line"
+					uci set "campus_multiwan.${NEXT_IFACE}.enabled=1"
+					uci set "campus_multiwan.${NEXT_IFACE}.is_primary=0"
+					uci set "campus_multiwan.${NEXT_IFACE}.macaddr=${NEXT_MAC}"
+					uci set "campus_multiwan.${NEXT_IFACE}.weight=${w_init}"
+					uci set "campus_multiwan.${NEXT_IFACE}.username=${q_user}"
+					uci set "campus_multiwan.${NEXT_IFACE}.password=${q_pass}"
+					uci set "campus_multiwan.${NEXT_IFACE}.remark=${rmk}"
+					uci commit campus_multiwan
+
+					"$SYNC_SH" apply >/dev/null 2>&1 || true
+
+					(
+						sleep 5
+						"$AUTH_SH" login "$NEXT_IFACE" >/dev/null 2>&1 || true
+						sf="$STATE_DIR/${NEXT_IFACE}.state"
+						if [ -f "$sf" ]; then
+							isp_val=$(sed -n 's/^ISP=//p' "$sf" | head -n 1)
+							changed=0
+							if [ "$auto_weight" = "1" ] && printf '%s' "$isp_val" | grep -q '电信'; then
+								uci set "campus_multiwan.${NEXT_IFACE}.weight=2"
+								changed=1
+							fi
+							if [ -z "$q_remark" ] && [ -n "$isp_val" ]; then
+								tag=$(printf '%s' "$isp_val" | awk '{print $NF}')
+								uci set "campus_multiwan.${NEXT_IFACE}.remark=${NEXT_IFACE} (${tag})"
+								changed=1
+							fi
+							if [ "$changed" = "1" ]; then
+								uci commit campus_multiwan
+								"$SYNC_SH" apply >/dev/null 2>&1 || true
+							fi
+						fi
+					) </dev/null >/dev/null 2>&1 &
+
+					msg="已创建 ${NEXT_IFACE} (MAC ${NEXT_MAC})，正在自动获取 IP 并认证上线"
+				fi
+
+				json_init
+				json_add_boolean "ok" "$ok"
+				json_add_string "iface" "${NEXT_IFACE:-}"
+				json_add_string "message" "$msg"
+				json_dump
+				;;
+
+			quick_del)
+				read -r input
+				json_load "$input"
+				json_get_var d_iface iface ""
+				ok=1
+				msg=""
+				if [ -z "$d_iface" ] || [ "$d_iface" = "wan" ]; then
+					ok=0
+					msg="主线 wan 不可删除"
+				else
+					"$AUTH_SH" logout "$d_iface" >/dev/null 2>&1 || true
+					uci -q delete "campus_multiwan.${d_iface}" || true
+					uci commit campus_multiwan
+					rm -f "$STATE_DIR/${d_iface}.state"
+					"$SYNC_SH" apply >/dev/null 2>&1 || true
+					msg="已删除 ${d_iface} 并同步更新负载均衡"
+				fi
+				json_init
+				json_add_boolean "ok" "$ok"
+				json_add_string "message" "$msg"
+				json_dump
+				;;
+
+			quick_edit)
+				read -r input
+				json_load "$input"
+				json_get_var e_iface iface ""
+				json_get_var e_en enabled "1"
+				json_get_var e_user username ""
+				json_get_var e_pass password ""
+				json_get_var e_rmk remark ""
+				json_get_var e_w weight "1"
+				ok=1
+				msg=""
+				if [ -z "$e_iface" ] || ! uci -q get "campus_multiwan.${e_iface}" >/dev/null 2>&1; then
+					ok=0
+					msg="线路不存在"
+				else
+					uci set "campus_multiwan.${e_iface}.enabled=${e_en}"
+					uci set "campus_multiwan.${e_iface}.username=${e_user}"
+					[ -n "$e_pass" ] && uci set "campus_multiwan.${e_iface}.password=${e_pass}"
+					[ -n "$e_rmk" ] && uci set "campus_multiwan.${e_iface}.remark=${e_rmk}"
+					[ "${e_w:-0}" -ge 1 ] 2>/dev/null && uci set "campus_multiwan.${e_iface}.weight=${e_w}"
+					uci commit campus_multiwan
+					"$SYNC_SH" apply >/dev/null 2>&1 || true
+					msg="已保存 ${e_iface} 并同步生效"
+				fi
+				json_init
+				json_add_boolean "ok" "$ok"
+				json_add_string "message" "$msg"
+				json_dump
+				;;
+
+			toggle_line)
+				read -r input
+				json_load "$input"
+				json_get_var t_iface iface ""
+				json_get_var t_en enabled "1"
+				ok=1
+				msg=""
+				if [ -z "$t_iface" ] || ! uci -q get "campus_multiwan.${t_iface}" >/dev/null 2>&1; then
+					ok=0
+					msg="线路不存在"
+				else
+					uci set "campus_multiwan.${t_iface}.enabled=${t_en}"
+					uci commit campus_multiwan
+					"$SYNC_SH" apply >/dev/null 2>&1 || true
+					if [ "$t_en" = "1" ]; then
+						( sleep 3; "$AUTH_SH" login "$t_iface" ) </dev/null >/dev/null 2>&1 &
+						msg="已启用 ${t_iface}，正在同步网络并上线"
+					else
+						msg="已停用 ${t_iface}"
+					fi
+				fi
+				json_init
+				json_add_boolean "ok" "$ok"
+				json_add_string "message" "$msg"
+				json_dump
+				;;
+
+			set_global)
+				read -r input
+				json_load "$input"
+				json_get_var sg_en enabled "1"
+				json_get_var sg_mode mode "aggregate"
+				json_get_var sg_st sticky_timeout "600"
+				json_get_var sg_off auto_offload "1"
+				json_get_var sg_int check_interval "2"
+
+				uci set "campus_multiwan.main.enabled=${sg_en}"
+				uci set "campus_multiwan.main.mode=${sg_mode}"
+				uci set "campus_multiwan.main.sticky_timeout=${sg_st}"
+				uci set "campus_multiwan.main.auto_offload=${sg_off}"
+				uci set "campus_multiwan.main.check_interval=${sg_int}"
+				uci commit campus_multiwan
+				"$SYNC_SH" apply >/dev/null 2>&1 || true
+
+				json_init
+				json_add_boolean "ok" 1
+				json_add_string "message" "分流策略已更新并实时生效"
+				json_dump
+				;;
+
+			action)
+				read -r input
+				json_load "$input"
+				json_get_var op op ""
+				json_get_var iface iface ""
+
+				ok=1
+				msg="操作完成"
+				case "$op" in
+					login)
+						if "$AUTH_SH" login "$iface" >/dev/null 2>&1; then
+							msg="[$iface] 认证成功"
+						else
+							ok=0; msg="[$iface] 认证未成功，请查看状态或日志"
+						fi
+						;;
+					logout)
+						"$AUTH_SH" logout "$iface" >/dev/null 2>&1 || ok=0
+						msg="[$iface] 已请求下线"
+						;;
+					probe)
+						"$AUTH_SH" probe "$iface" >/dev/null 2>&1 || ok=0
+						msg="[$iface] 出口探测完成"
+						;;
+					keepalive)
+						"$AUTH_SH" keepalive >/dev/null 2>&1 || ok=0
+						msg="全线路保活巡检完成"
+						;;
+					sync)
+						"$SYNC_SH" apply >/dev/null 2>&1 || ok=0
+						msg="网络与负载均衡规则已重新同步"
+						;;
+					*)
+						ok=0; msg="未知操作: $op"
+						;;
+				esac
+
+				json_init
+				json_add_boolean "ok" "$ok"
+				json_add_string "message" "$msg"
+				json_dump
+				;;
+
+			logs)
+				json_init
+				content=""
+				wd_content=""
+				[ -f "$STATE_DIR/campus.log" ] && content=$(tail -n 100 "$STATE_DIR/campus.log")
+				[ -f "/tmp/5g-watchdog.log" ] && wd_content=$(tail -n 60 "/tmp/5g-watchdog.log")
+				json_add_string "logs" "$content"
+				json_add_string "campus" "$content"
+				json_add_string "watchdog" "$wd_content"
+				json_dump
+				;;
+
+			wg_status)
+				json_init
+				wg_en=$(uci -q get wg_easy.main.enabled || echo "0")
+				wg_if=$(uci -q get wg_easy.main.interface || echo "wg0")
+				wg_ip=$(uci -q get wg_easy.main.local_ip || echo "10.66.0.2/24")
+				wg_pub=$(uci -q get wg_easy.main.public_key || true)
+				wg_peer=$(uci -q get wg_easy.main.peer_public_key || true)
+				wg_host=$(uci -q get wg_easy.main.endpoint_host || true)
+				wg_port=$(uci -q get wg_easy.main.endpoint_port || echo "51820")
+				wg_allow=$(uci -q get wg_easy.main.allowed_ips || echo "10.66.0.0/24")
+				wg_ka=$(uci -q get wg_easy.main.keepalive || echo "25")
+				wg_lan=$(uci -q get wg_easy.main.allow_lan || echo "1")
+				wg_camp=$(uci -q get wg_easy.main.allow_campus || echo "1")
+
+				wg_up=0
+				wg_hs=0
+				wg_hs_age=-1
+				wg_rx=0
+				wg_tx=0
+				wg_live_ep=""
+				if [ -d "/sys/class/net/$wg_if" ]; then
+					wg_up=1
+					wg_rx=$(cat "/sys/class/net/$wg_if/statistics/rx_bytes" 2>/dev/null || echo 0)
+					wg_tx=$(cat "/sys/class/net/$wg_if/statistics/tx_bytes" 2>/dev/null || echo 0)
+					peer_line=$(wg show "$wg_if" dump 2>/dev/null | sed -n '2p' || true)
+					if [ -n "$peer_line" ]; then
+						wg_live_ep=$(printf '%s' "$peer_line" | awk '{print $3}')
+						wg_hs=$(printf '%s' "$peer_line" | awk '{print $5}')
+						if [ "${wg_hs:-0}" -gt 0 ] 2>/dev/null; then
+							now_ts=$(date +%s)
+							wg_hs_age=$((now_ts - wg_hs))
+							[ "$wg_hs_age" -lt 0 ] && wg_hs_age=0
+						fi
+					fi
+				fi
+
+				json_add_boolean "enabled" "$wg_en"
+				json_add_boolean "up" "$wg_up"
+				json_add_string "interface" "$wg_if"
+				json_add_string "local_ip" "$wg_ip"
+				json_add_string "public_key" "$wg_pub"
+				json_add_string "peer_public_key" "$wg_peer"
+				json_add_string "endpoint_host" "$wg_host"
+				json_add_int "endpoint_port" "${wg_port:-51820}"
+				json_add_string "live_endpoint" "$wg_live_ep"
+				json_add_string "allowed_ips" "$wg_allow"
+				json_add_int "keepalive" "${wg_ka:-25}"
+				json_add_boolean "allow_lan" "$wg_lan"
+				json_add_boolean "allow_campus" "$wg_camp"
+				json_add_int "latest_handshake" "${wg_hs:-0}"
+				json_add_int "handshake_age" "${wg_hs_age:--1}"
+				json_add_string "rx_bytes" "${wg_rx:-0}"
+				json_add_string "tx_bytes" "${wg_tx:-0}"
+				json_dump
+				;;
+
+			wg_save)
+				read -r input
+				json_load "$input"
+				json_get_var ws_en enabled "1"
+				json_get_var ws_ip local_ip "10.66.0.2/24"
+				json_get_var ws_priv private_key ""
+				json_get_var ws_peer peer_public_key ""
+				json_get_var ws_host endpoint_host ""
+				json_get_var ws_port endpoint_port "51820"
+				json_get_var ws_allow allowed_ips "10.66.0.0/24"
+				json_get_var ws_ka keepalive "25"
+				json_get_var ws_lan allow_lan "1"
+				json_get_var ws_camp allow_campus "1"
+
+				uci -q get wg_easy.main >/dev/null 2>&1 || uci set wg_easy.main=tunnel
+				uci set "wg_easy.main.enabled=${ws_en}"
+				uci set "wg_easy.main.interface=wg0"
+				uci set "wg_easy.main.local_ip=${ws_ip}"
+				[ -n "$ws_priv" ] && uci set "wg_easy.main.private_key=${ws_priv}"
+				uci set "wg_easy.main.peer_public_key=${ws_peer}"
+				uci set "wg_easy.main.endpoint_host=${ws_host}"
+				uci set "wg_easy.main.endpoint_port=${ws_port}"
+				uci set "wg_easy.main.allowed_ips=${ws_allow}"
+				uci set "wg_easy.main.keepalive=${ws_ka}"
+				uci set "wg_easy.main.allow_lan=${ws_lan}"
+				uci set "wg_easy.main.allow_campus=${ws_camp}"
+				uci commit wg_easy
+
+				"$WG_SYNC" apply >/dev/null 2>&1 || true
+				"$SYNC_SH" apply >/dev/null 2>&1 || true
+
+				json_init
+				json_add_boolean "ok" 1
+				json_add_string "message" "WireGuard 隧道与转发策略已保存并生效"
+				json_dump
+				;;
+
+			wg_toggle)
+				read -r input
+				json_load "$input"
+				json_get_var wt_en enabled "1"
+				uci -q get wg_easy.main >/dev/null 2>&1 || uci set wg_easy.main=tunnel
+				uci set "wg_easy.main.enabled=${wt_en}"
+				uci commit wg_easy
+				"$WG_SYNC" apply >/dev/null 2>&1 || true
+				"$SYNC_SH" apply >/dev/null 2>&1 || true
+
+				json_init
+				json_add_boolean "ok" 1
+				if [ "$wt_en" = "1" ]; then
+					json_add_string "message" "WireGuard 隧道已启动"
+				else
+					json_add_string "message" "WireGuard 隧道已关闭"
+				fi
+				json_dump
+				;;
+
+			wg_genkey)
+				gk_priv=$(wg genkey 2>/dev/null || true)
+				gk_pub=$(printf '%s' "$gk_priv" | wg pubkey 2>/dev/null || true)
+				json_init
+				json_add_string "private_key" "$gk_priv"
+				json_add_string "public_key" "$gk_pub"
+				json_dump
+				;;
+
+			wifi_status)
+				net_wifi=$(ubus call network.wireless status '{}' 2>/dev/null || true)
+				json_init
+				json_add_array "radios"
+				uci -q get wireless.radio0 >/dev/null 2>&1 && emit_radio radio0 "$net_wifi"
+				uci -q get wireless.radio1 >/dev/null 2>&1 && emit_radio radio1 "$net_wifi"
+				json_close_array
+				json_dump
+				;;
+
+			wifi_save)
+				read -r input
+				json_load "$input"
+				json_get_var wf_radio radio ""
+				json_get_var wf_en enabled "1"
+				json_get_var wf_ssid ssid ""
+				json_get_var wf_key key ""
+				json_get_var wf_chan channel ""
+				json_get_var wf_ht htmode ""
+
+				ok=1
+				msg=""
+				if [ "$wf_radio" != "radio0" ] && [ "$wf_radio" != "radio1" ]; then
+					ok=0
+					msg="无效的无线射频设备"
+				elif [ -n "$wf_key" ] && [ "${#wf_key}" -lt 8 ]; then
+					ok=0
+					msg="Wi-Fi 密码至少需要 8 位字符"
+				else
+					wf_isec="default_${wf_radio}"
+					wf_dis=1
+					[ "$wf_en" = "1" ] && wf_dis=0
+					uci set "wireless.${wf_radio}.disabled=${wf_dis}"
+					uci set "wireless.${wf_isec}.disabled=${wf_dis}"
+					[ -n "$wf_ssid" ] && uci set "wireless.${wf_isec}.ssid=${wf_ssid}"
+					[ -n "$wf_key" ] && uci set "wireless.${wf_isec}.key=${wf_key}"
+					[ -n "$wf_chan" ] && uci set "wireless.${wf_radio}.channel=${wf_chan}"
+					[ -n "$wf_ht" ] && uci set "wireless.${wf_radio}.htmode=${wf_ht}"
+					uci commit wireless
+					( sleep 1; wifi reload "$wf_radio" ) </dev/null >/dev/null 2>&1 &
+					if [ "$wf_en" = "1" ]; then
+						msg="已保存无线配置，正在重载 ${wf_radio}（约 3 秒生效）"
+					else
+						msg="已关闭 ${wf_radio} 无线网络"
+					fi
+				fi
+				json_init
+				json_add_boolean "ok" "$ok"
+				json_add_string "message" "$msg"
+				json_dump
+				;;
+
+			clients)
+				emit_clients_json
+				;;
+
+			sys_overview)
+				json_init
+				s_host=$(uci -q get system.@system[0].hostname || echo "HiWiFi-B70")
+				s_os=$(sed -n "s/^DISTRIB_DESCRIPTION='\([^']*\)'.*/\1/p" /etc/openwrt_release 2>/dev/null | head -n 1)
+				[ -z "$s_os" ] && s_os="ImmortalWrt 25.12.2"
+				s_kern=$(uname -r 2>/dev/null || echo "")
+				s_up=$(awk '{printf "%d", $1}' /proc/uptime 2>/dev/null || echo 0)
+				s_load=$(awk '{printf "%s / %s / %s", $1, $2, $3}' /proc/loadavg 2>/dev/null || echo "0.00 / 0.00 / 0.00")
+				s_mtot=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+				s_mavl=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
+				s_ct=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)
+				s_ctm=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo 32768)
+				s_ov=$(df -k /overlay 2>/dev/null | awk 'NR==2{printf "%s %s %s", $2, $3, $4}')
+				s_ov_tot=$(printf '%s' "$s_ov" | awk '{print $1}')
+				s_ov_use=$(printf '%s' "$s_ov" | awk '{print $2}')
+				s_ov_avl=$(printf '%s' "$s_ov" | awk '{print $3}')
+				s_lan=$(uci -q get network.lan.ipaddr || echo "192.168.1.1")
+				s_int=$(uci -q get campus_multiwan.main.check_interval || echo "2")
+				s_inst=0
+				grep -q 'campus-multiwan/auth.sh' /etc/mwan3.user 2>/dev/null && s_inst=1
+				s_wd=0
+				grep -q '5g-watchdog.sh' /etc/crontabs/root 2>/dev/null && s_wd=1
+
+				json_add_string "hostname" "$s_host"
+				json_add_string "model" "HiWiFi B70 (HC5962)"
+				json_add_string "os" "$s_os"
+				json_add_string "kernel" "$s_kern"
+				json_add_string "arch" "MT7621 Dual-Core 880MHz"
+				json_add_string "lan_ip" "$s_lan"
+				json_add_int "uptime" "${s_up:-0}"
+				json_add_string "load" "$s_load"
+				json_add_int "mem_total_kb" "${s_mtot:-0}"
+				json_add_int "mem_avail_kb" "${s_mavl:-0}"
+				json_add_int "overlay_total_kb" "${s_ov_tot:-0}"
+				json_add_int "overlay_used_kb" "${s_ov_use:-0}"
+				json_add_int "overlay_avail_kb" "${s_ov_avl:-0}"
+				json_add_int "conntrack_count" "${s_ct:-0}"
+				json_add_int "conntrack_max" "${s_ctm:-32768}"
+				json_add_boolean "instant_reauth" "$s_inst"
+				json_add_int "cron_interval" "${s_int:-2}"
+				json_add_boolean "watchdog_enabled" "$s_wd"
+				json_dump
+				;;
+
+			sys_action)
+				read -r input
+				json_load "$input"
+				json_get_var sa_op op ""
+				ok=1
+				msg="操作完成"
+				case "$sa_op" in
+					clear_logs)
+						: > "$STATE_DIR/campus.log" 2>/dev/null || true
+						: > "/tmp/5g-watchdog.log" 2>/dev/null || true
+						msg="运行日志已清空"
+						;;
+					reload_wifi)
+						( sleep 1; wifi reload ) </dev/null >/dev/null 2>&1 &
+						msg="正在重载双频无线网络…"
+						;;
+					reboot)
+						( sleep 1; reboot ) </dev/null >/dev/null 2>&1 &
+						msg="路由器正在重启，约 45 秒后自动恢复"
+						;;
+					*)
+						ok=0
+						msg="未知系统操作"
+						;;
+				esac
+				json_init
+				json_add_boolean "ok" "$ok"
+				json_add_string "message" "$msg"
+				json_dump
+				;;
+
+			account_detail)
+				read -r input
+				json_load "$input"
+				json_get_var ad_if iface ""
+				json_get_var ad_force force "0"
+				"$ACCT_SH" detail "$ad_if" "$ad_force"
+				;;
+
+			mab_toggle)
+				read -r input
+				json_load "$input"
+				json_get_var mt_if iface ""
+				json_get_var mt_en enable "1"
+				"$ACCT_SH" mab_toggle "$mt_if" "$mt_en"
+				;;
+
+			mab_unbind)
+				read -r input
+				json_load "$input"
+				json_get_var mu_if iface ""
+				json_get_var mu_mac mac ""
+				"$ACCT_SH" mab_unbind "$mu_if" "$mu_mac"
+				;;
+
+			kick_device)
+				read -r input
+				json_load "$input"
+				json_get_var kd_if iface ""
+				json_get_var kd_ip ip ""
+				"$ACCT_SH" kick "$kd_if" "$kd_ip"
+				;;
+
+			dns_status)
+				emit_dns_status
+				;;
+
+			dns_save)
+				read -r input
+				json_load "$input"
+				json_get_var d_en enabled "1"
+				json_get_var d_ad adblock "1"
+				json_get_var d_spd speed_mode "ping,tcp:80,tcp:443"
+				json_get_var d_exp serve_expired "1"
+				json_get_var d_pref prefetch "1"
+				json_get_var d_csz cache_size "8192"
+				json_get_var d_v4 force_ipv4 "1"
+				json_get_var d_hj dns_hijack "0"
+				json_get_var d_wl whitelist ""
+				json_get_var d_bl blacklist ""
+
+				uci -q get b70_dns.main >/dev/null 2>&1 || uci set b70_dns.main=dns
+				uci set "b70_dns.main.enabled=${d_en}"
+				uci set "b70_dns.main.adblock=${d_ad}"
+				uci set "b70_dns.main.speed_mode=${d_spd}"
+				uci set "b70_dns.main.serve_expired=${d_exp}"
+				uci set "b70_dns.main.prefetch=${d_pref}"
+				uci set "b70_dns.main.cache_size=${d_csz}"
+				uci set "b70_dns.main.force_ipv4=${d_v4}"
+				uci set "b70_dns.main.dns_hijack=${d_hj}"
+
+				uci -q delete b70_dns.main.whitelist || true
+				for item in $(printf '%s' "$d_wl" | tr ',\r\n;' '    '); do
+					[ -n "$item" ] && uci add_list "b70_dns.main.whitelist=${item}"
+				done
+				uci -q delete b70_dns.main.blacklist || true
+				for item in $(printf '%s' "$d_bl" | tr ',\r\n;' '    '); do
+					[ -n "$item" ] && uci add_list "b70_dns.main.blacklist=${item}"
+				done
+				uci commit b70_dns
+
+				ok=1
+				msg="DNS 引擎与去广告策略已保存并生效"
+				if ! "$DNS_SYNC" apply >/dev/null 2>&1; then
+					ok=0
+					msg="SmartDNS 启动异常，已自动回退到 dnsmasq 保障不断网"
+				fi
+
+				json_init
+				json_add_boolean "ok" "$ok"
+				json_add_string "message" "$msg"
+				json_dump
+				;;
+
+			dns_update_rules)
+				ok=0
+				msg="去广告规则更新失败，请检查网络连通性"
+				if "$DNS_SYNC" update_rules >/dev/null 2>&1; then
+					ok=1
+					rcnt=$(sed -n 's/^RULES=//p' /tmp/b70-dns/meta 2>/dev/null | head -n 1)
+					msg="Anti-AD 去广告规则已更新（共 ${rcnt:-0} 条拦截规则）"
+				fi
+				json_init
+				json_add_boolean "ok" "$ok"
+				json_add_string "message" "$msg"
+				json_dump
+				;;
+
+			dns_test)
+				emit_dns_test
+				;;
+
+			sqm_status)
+				emit_sqm_status
+				;;
+
+			sqm_save)
+				read -r input
+				json_load "$input"
+				json_get_var sq_en enabled "0"
+				json_get_var sq_pre preset "off"
+				json_get_var sq_dl download "0"
+				json_get_var sq_ul upload "38000"
+				json_get_var sq_qd qdisc "fq_codel"
+
+				sq_script="simple.qos"
+				case "$sq_pre" in
+					off)
+						sq_en=0
+						;;
+					upload_only)
+						sq_en=1
+						sq_dl=0
+						sq_qd="fq_codel"
+						sq_script="simple.qos"
+						;;
+					gaming)
+						sq_en=1
+						[ "${sq_dl:-0}" -le 0 ] 2>/dev/null && sq_dl=155000
+						sq_qd="fq_codel"
+						sq_script="simple.qos"
+						;;
+					cake)
+						sq_en=1
+						[ "${sq_dl:-0}" -le 0 ] 2>/dev/null && sq_dl=105000
+						sq_qd="cake"
+						sq_script="piece_of_cake.qos"
+						;;
+				esac
+				[ "$sq_qd" = "cake" ] && sq_script="piece_of_cake.qos"
+
+				uci -q get sqm.eth1 >/dev/null 2>&1 || uci set sqm.eth1=queue
+				uci set "sqm.eth1.enabled=${sq_en}"
+				uci set "sqm.eth1.interface=wan"
+				uci set "sqm.eth1.download=${sq_dl:-0}"
+				uci set "sqm.eth1.upload=${sq_ul:-38000}"
+				uci set "sqm.eth1.qdisc=${sq_qd}"
+				uci set "sqm.eth1.script=${sq_script}"
+				uci set "sqm.eth1.linklayer=ethernet"
+				uci set "sqm.eth1.overhead=44"
+				uci commit sqm
+
+				if [ "$sq_en" = "1" ]; then
+					/etc/init.d/sqm enable >/dev/null 2>&1 || true
+					/etc/init.d/sqm restart >/dev/null 2>&1 || true
+					msg="SQM 流控已启用并实时生效"
+				else
+					/etc/init.d/sqm stop >/dev/null 2>&1 || true
+					/etc/init.d/sqm disable >/dev/null 2>&1 || true
+					msg="SQM 流控已关闭，已恢复双线满血极速"
+				fi
+
+				json_init
+				json_add_boolean "ok" 1
+				json_add_string "message" "$msg"
+				json_dump
+				;;
+
+			wol_list)
+				emit_wol_list
+				;;
+
+			wol_wake)
+				read -r input
+				json_load "$input"
+				json_get_var wk_mac mac ""
+				json_get_var wk_name name ""
+				ok=0
+				msg="MAC 地址格式不正确"
+				if printf '%s' "$wk_mac" | grep -qE '^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$'; then
+					wk_mac_norm=$(printf '%s' "$wk_mac" | tr '-' ':' | tr 'A-F' 'a-f')
+					if [ -x /usr/bin/etherwake ]; then
+						etherwake -i br-lan -b "$wk_mac_norm" >/dev/null 2>&1 || true
+						etherwake -i br-lan -b "$wk_mac_norm" >/dev/null 2>&1 || true
+						ok=1
+						label="${wk_name:-$wk_mac_norm}"
+						msg="已通过 br-lan 向 ${label} (${wk_mac_norm}) 发送 WOL 魔术唤醒包"
+						mkdir -p "$STATE_DIR"
+						printf '%s [WOL] 唤醒 %s (%s)\n' "$(date '+%m-%d %H:%M:%S')" "$label" "$wk_mac_norm" >> "$STATE_DIR/campus.log"
+					else
+						msg="系统未安装 etherwake 组件"
+					fi
+				fi
+				json_init
+				json_add_boolean "ok" "$ok"
+				json_add_string "message" "$msg"
+				json_dump
+				;;
+
+			wol_save)
+				read -r input
+				json_load "$input"
+				json_get_var ws_name name ""
+				json_get_var ws_mac mac ""
+				ok=0
+				msg="请填写有效的设备名称与 MAC 地址"
+				if [ -n "$ws_name" ] && printf '%s' "$ws_mac" | grep -qE '^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$'; then
+					ws_mac_norm=$(printf '%s' "$ws_mac" | tr '-' ':' | tr 'A-F' 'a-f')
+					sec_id="d_$(printf '%s' "$ws_mac_norm" | tr -d ':')"
+					uci set "b70_wol.${sec_id}=device"
+					uci set "b70_wol.${sec_id}.name=${ws_name}"
+					uci set "b70_wol.${sec_id}.mac=${ws_mac_norm}"
+					uci set "b70_wol.${sec_id}.iface=br-lan"
+					uci commit b70_wol
+					ok=1
+					msg="已将 ${ws_name} 加入常用唤醒列表"
+				fi
+				json_init
+				json_add_boolean "ok" "$ok"
+				json_add_string "message" "$msg"
+				json_dump
+				;;
+
+			wol_del)
+				read -r input
+				json_load "$input"
+				json_get_var wd_id id ""
+				ok=1
+				msg="已移除常用唤醒设备"
+				if [ -n "$wd_id" ]; then
+					uci -q delete "b70_wol.${wd_id}" || true
+					uci commit b70_wol
+				else
+					ok=0
+					msg="设备标识无效"
+				fi
+				json_init
+				json_add_boolean "ok" "$ok"
+				json_add_string "message" "$msg"
+				json_dump
+				;;
+
+			elastic_status)
+				"$ELASTIC_SH" status
+				;;
+
+			elastic_save)
+				read -r input
+				json_load "$input"
+				json_get_var el_en enabled "1"
+				json_get_var el_mode mode "hybrid"
+				json_get_var el_extra extra_slots "1"
+				json_get_var el_res reserve_slots "1"
+				json_get_var el_dev dev_start "2"
+				json_get_var el_up bw_up_mbps "85"
+				json_get_var el_dn bw_down_mbps "20"
+				json_get_var el_cool cooldown_sec "300"
+
+				uci -q get campus_multiwan.elastic >/dev/null 2>&1 || uci set campus_multiwan.elastic=elastic
+				uci set "campus_multiwan.elastic.enabled=${el_en}"
+				uci set "campus_multiwan.elastic.mode=${el_mode}"
+				uci set "campus_multiwan.elastic.extra_slots=${el_extra}"
+				uci set "campus_multiwan.elastic.reserve_slots=${el_res}"
+				uci set "campus_multiwan.elastic.dev_start=${el_dev}"
+				uci set "campus_multiwan.elastic.bw_up_mbps=${el_up}"
+				uci set "campus_multiwan.elastic.bw_down_mbps=${el_dn}"
+				uci set "campus_multiwan.elastic.cooldown_sec=${el_cool}"
+				uci commit campus_multiwan
+
+				"$SYNC_SH" apply >/dev/null 2>&1 || true
+
+				json_init
+				json_add_boolean "ok" 1
+				json_add_string "message" "弹性多拨策略与待命槽位已同步生效"
+				json_dump
+				;;
+
+			elastic_action)
+				read -r input
+				json_load "$input"
+				json_get_var ea_op op ""
+				json_get_var ea_if iface ""
+				case "$ea_op" in
+					scale_up)
+						"$ELASTIC_SH" scale_up "$ea_if"
+						;;
+					scale_down)
+						"$ELASTIC_SH" scale_down "$ea_if"
+						;;
+					*)
+						json_init
+						json_add_boolean "ok" 0
+						json_add_string "message" "未知弹性操作"
+						json_dump
+						;;
+				esac
+				;;
+		esac
+		;;
+esac

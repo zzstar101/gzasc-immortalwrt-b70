@@ -1,0 +1,17 @@
+#!/bin/sh
+# Event-driven campus ePortal auto-login on WAN / vWAN ifup
+
+[ "$ACTION" = "ifup" ] || exit 0
+[ -n "${INTERFACE:-}" ] || exit 0
+
+GLOBAL_EN=$(uci -q get campus_multiwan.main.enabled || echo "0")
+[ "$GLOBAL_EN" = "1" ] || exit 0
+
+LINE_EN=$(uci -q get "campus_multiwan.${INTERFACE}.enabled" || echo "0")
+[ "$LINE_EN" = "1" ] || exit 0
+
+# Run asynchronously so netifd hotplug never blocks
+(
+	sleep 2
+	/usr/libexec/campus-multiwan/auth.sh login "$INTERFACE"
+) >/dev/null 2>&1 &

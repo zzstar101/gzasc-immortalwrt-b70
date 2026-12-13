@@ -1,0 +1,29 @@
+{
+	"luci-app-campus-multiwan": {
+		"description": "Grant access to HiWiFi B70 Control Center APIs",
+		"read": {
+			"ubus": {
+				"campus_multiwan": [
+					"status", "logs", "wg_status", "wifi_status", "clients",
+					"sys_overview", "account_detail",
+					"dns_status", "dns_test", "sqm_status", "wol_list",
+					"elastic_status"
+				]
+			},
+			"uci": [ "campus_multiwan", "wg_easy", "wireless", "b70_dns", "sqm", "b70_wol" ]
+		},
+		"write": {
+			"ubus": {
+				"campus_multiwan": [
+					"action", "quick_add", "quick_del", "quick_edit", "toggle_line",
+					"set_global", "wg_save", "wg_toggle", "wg_genkey", "wifi_save",
+					"sys_action", "mab_toggle", "mab_unbind", "kick_device",
+					"dns_save", "dns_update_rules", "sqm_save",
+					"wol_wake", "wol_save", "wol_del",
+					"elastic_save", "elastic_action"
+				]
+			},
+			"uci": [ "campus_multiwan", "wg_easy", "wireless", "b70_dns", "sqm", "b70_wol" ]
+		}
+	}
+}

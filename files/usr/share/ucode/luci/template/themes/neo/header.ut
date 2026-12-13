@@ -1,0 +1,144 @@
+{#
+  Neo NOC Console v2 for ImmortalWrt 25.12 (HiWiFi B70)
+  Dark-first precision telemetry shell, 0ms cached sidebar hydration, zero blur lag.
+-#}
+{%
+	import { getuid, getspnam } from 'luci.core';
+
+	const boardinfo = ubus.call('system', 'board');
+	const hostname = striptags(boardinfo?.hostname ?? 'HiWiFi-B70');
+	const raw_title = dispatched?.title ?? node?.title ?? '';
+	const page_title = striptags(raw_title ? _(raw_title) : '');
+
+	http.prepare_content('text/html; charset=UTF-8');
+-%}
+<!DOCTYPE html>
+<html lang="{{ dispatcher.lang }}" data-darkmode="true">
+	<head>
+		<meta charset="utf-8">
+		<title>{{ hostname }}{{ page_title ? ` // ${page_title}` : '' }}</title>
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+		<meta name="darkreader-lock">
+		<script>
+			(function(){
+				var r = document.documentElement, s = null;
+				try { s = localStorage.getItem('noc-theme'); } catch(e) {}
+				r.setAttribute('data-darkmode', s === 'light' ? 'false' : 'true');
+			})();
+		</script>
+		<link rel="icon" href="{{ media }}/logo.svg" type="image/svg+xml">
+		<link rel="stylesheet" href="{{ media }}/cascade.css?v=noc-2.1">
+		{% if (node?.css): %}
+		<link rel="stylesheet" href="{{ resource }}/{{ node.css }}">
+		{% endif %}
+		{% if (css): %}
+		<style>{{ css }}</style>
+		{% endif %}
+		<script src="{{ dispatcher.build_url('admin/translations', dispatcher.lang) }}"></script>
+		<script src="{{ resource }}/cbi.js"></script>
+	</head>
+
+	<body class="lang_{{ dispatcher.lang }}{{ blank_page ? ' noc-blank' : '' }}" data-page="{{ entityencode(join('-', ctx.request_path), true) }}">
+		{% if (!blank_page): %}
+		<div class="noc-shell">
+			<div id="noc-backdrop" class="noc-backdrop"></div>
+
+			<aside class="noc-sidebar" id="noc-sidebar" aria-label="Navigation">
+				<div class="noc-brand-bar">
+					<a class="noc-brand" href="/">
+						<span class="noc-led noc-led-live" aria-hidden="true"></span>
+						<span class="noc-brand-copy">
+							<strong>{{ hostname }}</strong>
+							<small class="mono">MT7621 · {{ version.distversion }}</small>
+						</span>
+					</a>
+					<button type="button" class="noc-btn-ico noc-mobile-only" id="noc-close-nav" aria-label="Close">
+						<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+					</button>
+				</div>
+
+				<nav class="noc-nav-wrap">
+					<ul class="noc-nav" id="topmenu"></ul>
+				</nav>
+				<script>
+					(function(){
+						try {
+							var cached = sessionStorage.getItem('noc_nav_v21');
+							var ul = document.getElementById('topmenu');
+							if (cached && ul) {
+								ul.innerHTML = cached;
+								var path = location.pathname;
+								var links = ul.querySelectorAll('a[href]');
+								ul.querySelectorAll('.active,.open').forEach(function(el){ el.classList.remove('active','open'); });
+								for (var i = 0; i < links.length; i++) {
+									var a = links[i];
+									if (a.getAttribute('href') === path) {
+										var li = a.parentNode;
+										li.classList.add('active');
+										var grp = li.closest('.noc-group');
+										if (grp) grp.classList.add('open','active');
+										break;
+									}
+								}
+							}
+						} catch(e) {}
+					})();
+				</script>
+
+				<div class="noc-side-telemetry">
+					<div class="noc-st-row">
+						<span class="noc-st-k">MEM</span>
+						<div class="noc-st-track"><div class="noc-st-fill" id="noc-st-membar" style="width:35%"></div></div>
+						<span class="noc-st-v mono" id="noc-st-mem">--</span>
+					</div>
+					<div class="noc-st-row">
+						<span class="noc-st-k">LOAD</span>
+						<span class="noc-st-v mono" id="noc-st-load">--</span>
+						<span class="noc-st-k" style="margin-left:auto">UP</span>
+						<span class="noc-st-v mono" id="noc-st-up">--</span>
+					</div>
+					<ul class="noc-modemenu" id="modemenu" style="display:none"></ul>
+				</div>
+			</aside>
+
+			<div class="noc-main">
+				<header class="noc-topbar">
+					<div class="noc-top-l">
+						<button type="button" class="noc-btn-ico noc-mobile-only" id="noc-open-nav" aria-label="Menu">
+							<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+						</button>
+						<div class="noc-crumb">
+							<span class="noc-crumb-host mono">{{ hostname }}</span>
+							<span class="noc-crumb-sep">/</span>
+							<span class="noc-crumb-cur">{{ page_title || 'Console' }}</span>
+						</div>
+					</div>
+					<div class="noc-top-r">
+						<div id="indicators" class="noc-indicators"></div>
+						<button type="button" class="noc-btn-ico" id="noc-theme-toggle" title="切换暗色 / 亮色控制台">
+							<svg class="noc-ico-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+							<svg class="noc-ico-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+						</button>
+					</div>
+				</header>
+
+				<main id="maincontent" class="noc-content container">
+					{% if (getuid() == 0 && getspnam('root')?.pwdp === ''): %}
+					<div class="alert-message warning">
+						<h4>{{ _('No password set!') }}</h4>
+						<p>{{ _('There is no password set on this router. Please configure a root password to protect the web interface.') }}</p>
+					</div>
+					{% endif %}
+
+					{% if (boardinfo.rootfs_type == "initramfs"): %}
+					<div class="alert-message warning">
+						<h4>{{ _('System running in recovery (initramfs) mode.') }}</h4>
+					</div>
+					{% endif %}
+
+					<noscript>
+						<div class="alert-message warning"><h4>{{ _('JavaScript required!') }}</h4></div>
+					</noscript>
+
+					<div id="tabmenu" class="noc-tabmenu" style="display:none"></div>
+		{% endif %}

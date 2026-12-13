@@ -1,0 +1,6 @@
+# Wake-on-LAN devices (managed via Web Console -> Wi-Fi & 终端)
+# Example:
+# config device 'my_pc'
+# 	option name '宿舍台式机'
+# 	option mac 'aa:bb:cc:dd:ee:ff'
+# 	option iface 'br-lan'
