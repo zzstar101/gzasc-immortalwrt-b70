@@ -1,0 +1,8 @@
+#!/bin/sh /etc/rc.common
+# Ensures persistent SmartDNS rule files & /tmp/b70-dns/meta exist BEFORE S19smartdns starts
+
+START=18
+
+start() {
+	[ -x /usr/libexec/campus-multiwan/dns_sync.sh ] && /usr/libexec/campus-multiwan/dns_sync.sh boot >/dev/null 2>&1 || true
+}

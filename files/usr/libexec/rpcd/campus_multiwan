@@ -235,6 +235,9 @@ emit_dns_status() {
 	if [ -f /tmp/b70-dns/meta ]; then
 		rules=$(sed -n 's/^RULES=//p' /tmp/b70-dns/meta | head -n 1)
 		updated=$(sed -n 's/^UPDATED=//p' /tmp/b70-dns/meta | head -n 1)
+	elif [ -f /etc/b70-dns/anti-ad.conf ]; then
+		rules=$(grep -c '^address /' /etc/b70-dns/anti-ad.conf 2>/dev/null || echo 0)
+		updated=$(date -r /etc/b70-dns/anti-ad.conf +%s 2>/dev/null || echo 0)
 	elif [ -f /tmp/b70-dns/anti-ad.conf ]; then
 		rules=$(grep -c '^address /' /tmp/b70-dns/anti-ad.conf 2>/dev/null || echo 0)
 		updated=$(date -r /tmp/b70-dns/anti-ad.conf +%s 2>/dev/null || echo 0)

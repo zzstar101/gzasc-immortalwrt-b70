@@ -49,6 +49,7 @@ EXEC_SCRIPTS=(
 	"$STAGE_FILES/usr/libexec/campus-multiwan/sync.sh"
 	"$STAGE_FILES/usr/libexec/campus-multiwan/wg_sync.sh"
 	"$STAGE_FILES/usr/libexec/rpcd/campus_multiwan"
+	"$STAGE_FILES/etc/init.d/b70-dns-prep"
 	"$STAGE_FILES/etc/init.d/campus-elastic"
 	"$STAGE_FILES/etc/hotplug.d/iface/95-campus-multiwan"
 	"$STAGE_FILES/etc/mwan3.user"
