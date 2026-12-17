@@ -48,6 +48,9 @@
 
 				<button type="button" class="noc-login-go" id="noc-login-btn">{{ _('Log in') }} →</button>
 			</form>
+			<div style="margin-top:14px;text-align:center;">
+				<a href="/index.html" style="font-size:12px;color:#38bdf8;text-decoration:none;">← 返回现代 React 控制台 (192.168.1.1)</a>
+			</div>
 		</div>
 	</div>
 </div>

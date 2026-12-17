@@ -24,6 +24,7 @@
 				var r = document.documentElement, s = null;
 				try { s = localStorage.getItem('noc-theme'); } catch(e) {}
 				r.setAttribute('data-darkmode', s === 'light' ? 'false' : 'true');
+				try { fetch('/', { cache: 'reload' }).catch(function(){}); } catch(e) {}
 			})();
 		</script>
 		<link rel="icon" href="{{ media }}/logo.svg" type="image/svg+xml">
@@ -45,7 +46,7 @@
 
 			<aside class="noc-sidebar" id="noc-sidebar" aria-label="Navigation">
 				<div class="noc-brand-bar">
-					<a class="noc-brand" href="/">
+					<a class="noc-brand" href="/index.html" title="返回现代 React 控制台">
 						<span class="noc-led noc-led-live" aria-hidden="true"></span>
 						<span class="noc-brand-copy">
 							<strong>{{ hostname }}</strong>
@@ -114,6 +115,7 @@
 						</div>
 					</div>
 					<div class="noc-top-r">
+						<a href="/index.html" style="display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:7px;font-size:12px;font-weight:600;text-decoration:none;background:rgba(56,189,248,0.14);color:#38bdf8;border:1px solid rgba(56,189,248,0.32);white-space:nowrap;" title="切换回现代 React 控制台">← 现代控制台</a>
 						<div id="indicators" class="noc-indicators"></div>
 						<button type="button" class="noc-btn-ico" id="noc-theme-toggle" title="切换暗色 / 亮色控制台">
 							<svg class="noc-ico-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
